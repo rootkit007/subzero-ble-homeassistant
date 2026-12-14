@@ -49,7 +49,9 @@ DISPLAY_PIN_RETRY_SECONDS = 3.0
 DISPLAY_PIN_ACK_TIMEOUT = 3.0
 # Door-closed display_pin fails; keep trying long enough to walk over and open it.
 DISPLAY_PIN_RETRY_TIMEOUT = 120.0
-MAX_FRAME_BYTES = 4096
+# Cove dishwasher get payloads exceed 4 KiB (full field dump incl.
+# notifications); 4096 overflowed reassembly and dropped every poll.
+MAX_FRAME_BYTES = 32768
 UPDATE_INTERVAL_SECONDS = 10
 # Failed polls retry immediately this many times before entities go unavailable.
 POLL_ATTEMPTS = 3
