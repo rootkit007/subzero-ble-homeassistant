@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -44,6 +45,27 @@ class SubZeroSensorEntityDescription(SensorEntityDescription):
 
     value_fn: Callable[[SubZeroData], float | int | str | None]
     attrs_fn: Callable[[SubZeroData], Mapping[str, Any]] | None = None
+
+
+def wash_time_remaining_minutes(data: SubZeroData) -> float | None:
+    """Minutes until wash_cycle_end_time, on the appliance's own clock.
+
+    The poll carries the appliance time in ``time``; using it (rather than
+    HA's clock) keeps the difference right even if the appliance clock is
+    unset. Returns 0 when no wash is running.
+    """
+    if not data.fields.get("wash_cycle_on"):
+        return 0 if "wash_cycle_on" in data.fields else None
+    end_raw = data.fields.get("wash_cycle_end_time")
+    now_raw = data.fields.get("time")
+    if not isinstance(end_raw, str) or not isinstance(now_raw, str):
+        return None
+    try:
+        end = datetime.fromisoformat(end_raw)
+        now = datetime.fromisoformat(now_raw)
+    except ValueError:
+        return None
+    return max(0.0, (end - now).total_seconds() / 60)
 
 
 # Writable fridge/freezer setpoints live on the number platform.
@@ -160,6 +182,40 @@ SENSOR_DESCRIPTIONS: tuple[SubZeroSensorEntityDescription, ...] = (
         suggested_display_precision=0,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=parse_uptime_seconds,
+    ),
+    # Cove dishwasher fields (unknown on refrigerators). wash_status and
+    # wash_cycle are appliance enum codes; no name mapping is known yet.
+    SubZeroSensorEntityDescription(
+        key="wash_status",
+        name="Wash Status",
+        icon="mdi:dishwasher",
+        suggested_display_precision=0,
+        value_fn=lambda data: field_number(data, "wash_status"),
+    ),
+    SubZeroSensorEntityDescription(
+        key="wash_cycle",
+        name="Wash Cycle Code",
+        icon="mdi:dishwasher",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+        value_fn=lambda data: field_number(data, "wash_cycle"),
+    ),
+    SubZeroSensorEntityDescription(
+        key="wash_time_remaining",
+        name="Wash Time Remaining",
+        icon="mdi:timer-outline",
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        value_fn=wash_time_remaining_minutes,
+    ),
+    SubZeroSensorEntityDescription(
+        key="wash_cycle_end_time",
+        name="Wash Cycle End Time",
+        icon="mdi:clock-end",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: field_text(data, "wash_cycle_end_time"),
     ),
     SubZeroSensorEntityDescription(
         key="version",
