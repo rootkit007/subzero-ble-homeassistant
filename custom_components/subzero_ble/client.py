@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from .const import (
     DISPLAY_PIN_DURATION,
     DISPLAY_PIN_RETRY_SECONDS,
     DISPLAY_PIN_RETRY_TIMEOUT,
+    DUPLICATE_INDICATION_WINDOW_SECONDS,
     GET_ASYNC_COMMAND,
     GET_COMMAND,
     LINK_SETTLE_SECONDS,
@@ -95,6 +97,10 @@ class SubZeroBleClient:
         self._on_disconnect = on_disconnect
         self._pin = pin
         self._buffers: dict[str, bytearray] = {}
+        # Last indication accepted per characteristic, for duplicate
+        # delivery suppression (see DUPLICATE_INDICATION_WINDOW_SECONDS).
+        self._last_indication: dict[str, tuple[bytes, float]] = {}
+        self._dropped_duplicate_indications = 0
         self._response_future: asyncio.Future[bytes] | None = None
         self._expect_uuid: str | None = None
         self._lock = asyncio.Lock()
@@ -142,6 +148,7 @@ class SubZeroBleClient:
         self._subscribed.clear()
         self._unlocked = False
         self._buffers.clear()
+        self._last_indication.clear()
         if self._closing:
             return
         pairing = self._pairing
@@ -213,12 +220,38 @@ class SubZeroBleClient:
         """Reassemble fragmented JSON indications until a trailing newline."""
         _log_ble_pdu("RX", characteristic, data)
         uuid = str(characteristic.uuid).lower()
+        fragment = bytes(data)
+        now = time.monotonic()
+        last = self._last_indication.get(uuid)
+        if (
+            last is not None
+            and last[0] == fragment
+            and now - last[1] <= DUPLICATE_INDICATION_WINDOW_SECONDS
+        ):
+            # Same fragment delivered again near-simultaneously: a second
+            # BlueZ watcher on this characteristic, not payload content.
+            # Appending it would splice the frame (every chunk doubled),
+            # which is how reassembly overflowed and polls garbled while
+            # the appliance itself was reachable and bonded.
+            self._dropped_duplicate_indications += 1
+            if self._dropped_duplicate_indications % 100 == 1:
+                _LOGGER.warning(
+                    "Dropping duplicate Sub-Zero indications on %s "
+                    "(%s dropped so far); BlueZ is delivering each "
+                    "fragment more than once",
+                    _channel_name(characteristic),
+                    self._dropped_duplicate_indications,
+                )
+            return
+        self._last_indication[uuid] = (fragment, now)
         buffer = self._buffers.setdefault(uuid, bytearray())
-        buffer.extend(data)
+        buffer.extend(fragment)
         if len(buffer) > MAX_FRAME_BYTES:
             _LOGGER.warning("Sub-Zero BLE reassembly buffer overflow; resetting")
-            buffer.clear()
-            return
+            _resync_buffer(buffer)
+            if len(buffer) > MAX_FRAME_BYTES:
+                buffer.clear()
+                return
 
         while True:
             complete = _pop_complete_json(buffer)
@@ -281,7 +314,7 @@ class SubZeroBleClient:
             raw = await self._write_and_wait(
                 channel, GET_COMMAND, timeout=POLL_TIMEOUT
             )
-        return self._parse_payload(raw)
+        return self._parse_payload(raw, strict=True)
 
     async def async_display_pin(
         self, duration: int = DISPLAY_PIN_DURATION
@@ -767,6 +800,9 @@ class SubZeroBleClient:
         assert self._client is not None
         uuid = str(channel.uuid).lower()
         self._buffers.setdefault(uuid, bytearray()).clear()
+        # A fresh command response may legitimately start with the same
+        # fragment as the previous push; do not dedupe across the write.
+        self._last_indication.pop(uuid, None)
         loop = asyncio.get_running_loop()
         self._response_future = loop.create_future()
         self._expect_uuid = uuid
@@ -824,14 +860,29 @@ class SubZeroBleClient:
         self._subscribed.add(uuid)
         _LOGGER.debug("Subscribed to %s", characteristic.uuid)
 
-    def _parse_payload(self, raw_data: bytes) -> SubZeroData:
-        """Parse raw JSON bytes into SubZeroData."""
-        from .coordinator import SubZeroData
+    def _parse_payload(
+        self, raw_data: bytes, *, strict: bool = False
+    ) -> SubZeroData:
+        """Parse raw JSON bytes into SubZeroData.
 
+        Push notifications stay lenient: a garbled push is dropped and the
+        next poll repairs state. Polls are strict -- a garbled, empty, or
+        error-status response raises instead of returning empty data.
+        Returning empty data counted as a successful poll, so entities
+        sat at unknown/stale merged values for days while every poll
+        response was spliced beyond decoding.
+        """
         printable = _printable(raw_data)
         payload = _loads_json(raw_data)
         if payload is None:
             _LOGGER.error("Failed to decode Sub-Zero payload %s", printable)
+            if strict:
+                raise BleakError(
+                    "Sub-Zero poll response could not be decoded "
+                    f"({len(raw_data)} bytes); treating as a failed poll"
+                )
+            from .coordinator import SubZeroData
+
             return SubZeroData()
 
         _LOGGER.debug("Received Sub-Zero JSON: %s", payload)
@@ -843,9 +894,28 @@ class SubZeroBleClient:
                 payload.get("status_msg"),
                 printable,
             )
+            if strict:
+                if rejected := _invalid_pin_from_payload(payload):
+                    raise rejected
+                raise BleakError(
+                    f"Sub-Zero poll returned status {payload.get('status')} "
+                    f"({payload.get('status_msg')})"
+                )
+            from .coordinator import SubZeroData
+
             return SubZeroData()
 
         fields = _extract_fields(payload)
+        if strict and not (
+            set(fields) - {"status", "status_msg", "resp", "props", "msg_types"}
+        ):
+            raise BleakError(
+                "Sub-Zero poll returned no state fields; "
+                "treating as a failed poll"
+            )
+
+        from .coordinator import SubZeroData
+
         parsed = SubZeroData(
             fridge_temp=_optional_float(
                 fields, "ref_set_temp", "refTemp", "fridge_temp"
@@ -992,6 +1062,31 @@ def _extract_fields(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(props, dict) and props:
         return props
     return payload
+
+
+_FRAME_START_MARKERS = (
+    b'{"status"',
+    b'{"resp"',
+    b'{"props"',
+    b'{"msg_types"',
+)
+
+
+def _resync_buffer(buffer: bytearray) -> None:
+    """Drop a spliced/oversized buffer back to the last frame start.
+
+    Clearing outright loses the head of the frame currently arriving and
+    guarantees the next newline terminates a tail fragment that cannot
+    decode. Keeping from the last envelope marker gives reassembly a
+    chance to recover the newest frame instead.
+    """
+    start = -1
+    for marker in _FRAME_START_MARKERS:
+        start = max(start, buffer.rfind(marker))
+    if start > 0:
+        del buffer[:start]
+    elif start == -1:
+        buffer.clear()
 
 
 def _pop_complete_json(buffer: bytearray) -> bytes | None:

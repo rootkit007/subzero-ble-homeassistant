@@ -52,6 +52,11 @@ DISPLAY_PIN_RETRY_TIMEOUT = 120.0
 # Cove dishwasher get payloads exceed 4 KiB (full field dump incl.
 # notifications); 4096 overflowed reassembly and dropped every poll.
 MAX_FRAME_BYTES = 32768
+# BlueZ can deliver the same indication to more than one watcher on the
+# same characteristic (stale GATT clients, re-subscribes after reconnect).
+# Identical consecutive fragments arriving this close together are one
+# delivery, not two payload chunks; drop the copies before reassembly.
+DUPLICATE_INDICATION_WINDOW_SECONDS = 0.1
 UPDATE_INTERVAL_SECONDS = 10
 # Failed polls retry immediately this many times before entities go unavailable.
 POLL_ATTEMPTS = 3

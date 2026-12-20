@@ -39,7 +39,10 @@ if "bleak_retry_connector" not in sys.modules:
         sys.modules["bleak_retry_connector"] = _brc
 
 try:
-    from custom_components.subzero_ble.client import SubZeroBleClient
+    from custom_components.subzero_ble.client import (
+        SubZeroBleClient,
+        SubZeroInvalidPin,
+    )
 except ModuleNotFoundError:
     # Allow `python3 -m unittest` without Home Assistant installed.
     _pkg_dir = Path(__file__).resolve().parents[1] / "custom_components" / "subzero_ble"
@@ -49,7 +52,10 @@ except ModuleNotFoundError:
     _pkg = types.ModuleType("custom_components.subzero_ble")
     _pkg.__path__ = [str(_pkg_dir)]
     sys.modules["custom_components.subzero_ble"] = _pkg
-    from custom_components.subzero_ble.client import SubZeroBleClient
+    from custom_components.subzero_ble.client import (
+        SubZeroBleClient,
+        SubZeroInvalidPin,
+    )
 
 from custom_components.subzero_ble.const import CHAR_D5_UUID, CHAR_D7_UUID
 
@@ -322,3 +328,101 @@ class ConnectTimeoutTests(unittest.IsolatedAsyncioTestCase):
                 BleakError, f"Timed out after 0s connecting to Sub-Zero {ADDRESS}"
             ):
                 await client._connect_and_setup()
+
+
+class DuplicateIndicationTests(unittest.IsolatedAsyncioTestCase):
+    """BlueZ delivering each fragment twice must not splice the frame."""
+
+    async def test_consecutive_duplicate_fragments_are_dropped(self) -> None:
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        loop = asyncio.get_running_loop()
+        client._response_future = loop.create_future()
+        client._expect_uuid = CHAR_D7_UUID.lower()
+        with self.assertLogs(
+            "custom_components.subzero_ble.client", level="WARNING"
+        ):
+            for fragment in (
+                b'{"status":0,"resp":{"wash_cycle_on":true,',
+                b'"wash_time_remaining":42}}\n',
+            ):
+                client._notification_handler(d7, bytearray(fragment))
+                client._notification_handler(d7, bytearray(fragment))
+        raw = await asyncio.wait_for(client._response_future, timeout=1)
+        self.assertEqual(
+            raw,
+            b'{"status":0,"resp":{"wash_cycle_on":true,'
+            b'"wash_time_remaining":42}}',
+        )
+        self.assertEqual(client._dropped_duplicate_indications, 2)
+
+    async def test_repeat_after_window_is_kept(self) -> None:
+        """An identical fragment later is payload content, not a copy."""
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        fragment = b'{"status":0,"resp":{"a":'
+        loop = asyncio.get_running_loop()
+        client._response_future = loop.create_future()
+        client._expect_uuid = CHAR_D7_UUID.lower()
+        client._notification_handler(d7, bytearray(fragment))
+        # Age the last-accepted stamp past the dedupe window.
+        uuid = CHAR_D7_UUID.lower()
+        data, stamp = client._last_indication[uuid]
+        client._last_indication[uuid] = (data, stamp - 10)
+        client._notification_handler(d7, bytearray(fragment))
+        client._notification_handler(d7, bytearray(b"1}}\n"))
+        raw = await asyncio.wait_for(client._response_future, timeout=1)
+        self.assertEqual(raw, fragment + fragment + b"1}}")
+        self.assertEqual(client._dropped_duplicate_indications, 0)
+
+
+class StrictPollParseTests(unittest.TestCase):
+    """A garbled/empty poll response is a failure, not empty success."""
+
+    def setUp(self) -> None:
+        self.client = SubZeroBleClient(_ble_device(), pin=PIN)
+
+    def test_garbled_poll_raises(self) -> None:
+        with self.assertRaisesRegex(BleakError, "could not be decoded"):
+            self.client._parse_payload(
+                b'{},"service_mode":0,"time":"2026-12-20"', strict=True
+            )
+
+    def test_empty_poll_raises(self) -> None:
+        with self.assertRaisesRegex(BleakError, "no state fields"):
+            self.client._parse_payload(b'{"status":0,"resp":{}}', strict=True)
+
+    def test_error_status_poll_raises(self) -> None:
+        with self.assertRaisesRegex(BleakError, "returned status 1"):
+            self.client._parse_payload(
+                b'{"status":1,"resp":{}}', strict=True
+            )
+
+    def test_invalid_pin_poll_raises_invalid_pin(self) -> None:
+        with self.assertRaises(SubZeroInvalidPin):
+            self.client._parse_payload(
+                b'{"status":302,"resp":{"lockout_duration":30}}',
+                strict=True,
+            )
+
+
+class BufferResyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overflow_keeps_newest_frame_start(self) -> None:
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        loop = asyncio.get_running_loop()
+        client._response_future = loop.create_future()
+        client._expect_uuid = CHAR_D7_UUID.lower()
+        frame = b'{"status":0,"resp":{"wash_cycle_on":true}}\n'
+        with (
+            patch(
+                "custom_components.subzero_ble.client.MAX_FRAME_BYTES",
+                len(frame) + 8,
+            ),
+            self.assertLogs(
+                "custom_components.subzero_ble.client", level="WARNING"
+            ),
+        ):
+            client._notification_handler(d7, bytearray(b"x" * 64 + frame))
+        raw = await asyncio.wait_for(client._response_future, timeout=1)
+        self.assertEqual(raw, frame.rstrip(b"\n"))
