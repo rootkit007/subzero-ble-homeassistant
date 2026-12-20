@@ -113,6 +113,12 @@ class SubZeroBleClient:
         # each reconnect, multiplying duplicate indication delivery
         # (observed: 600k+ duplicate fragments dropped in ~2.3 hours).
         self._subscribed_client: BleakClientWithServiceCache | None = None
+        # Latest handler generation per characteristic. Every start_notify
+        # registers a new handler; watchers leaked by earlier registrations
+        # keep firing, and when establish_connection reuses the same client
+        # object the identity check cannot tell them apart. Only the newest
+        # generation for a characteristic may feed reassembly.
+        self._handler_generations: dict[str, int] = {}
         self._closing = False
         self._unlocked = False
         self._use_get_verb = False
@@ -193,22 +199,36 @@ class SubZeroBleClient:
         return client
 
     def _notification_handler_for(
-        self, client: BleakClientWithServiceCache
+        self, client: BleakClientWithServiceCache, uuid: str
     ) -> Callable[[BleakGATTCharacteristic, bytearray], None]:
-        """Return a notification callback that only accepts data from `client`.
+        """Return a notification callback for the newest subscription.
 
         Bleak's BlueZ backend hands every characteristic value change on a
-        device to each BleakClient still watching that device. If an older
+        device to each watcher still registered for that device. If an older
         GATT client survives a reconnect, each indication reaches our handler
         twice and the two copies interleave in the reassembly buffer
-        (issues #36, #41). Drop data from any client that is no longer current.
+        (issues #36, #41). The identity check drops replaced clients, but
+        establish_connection can reuse the same cached client object, so
+        stacked watchers from earlier start_notify calls on that object are
+        indistinguishable by identity. The generation check drops every
+        handler except the latest registered for the characteristic.
         """
+        generation = self._handler_generations.get(uuid, 0) + 1
+        self._handler_generations[uuid] = generation
         warned = False
 
         def _handler(
             characteristic: BleakGATTCharacteristic, data: bytearray
         ) -> None:
             nonlocal warned
+            if self._handler_generations.get(uuid) != generation:
+                _BLE_LOG.debug(
+                    "Ignoring %s-byte indication on %s from a superseded "
+                    "subscription watcher",
+                    len(data),
+                    _channel_name(characteristic),
+                )
+                return
             if client is not self._client:
                 if not warned:
                     warned = True
@@ -305,7 +325,7 @@ class SubZeroBleClient:
                     "BLE link dropped during poll; reconnecting and retrying: %s",
                     err,
                 )
-                await self._disconnect_unlocked()
+                await self._disconnect_unlocked(keep_subscriptions=True)
                 return await self._poll_once()
 
     async def _poll_once(self) -> SubZeroData:
@@ -538,8 +558,19 @@ class SubZeroBleClient:
         async with self._lock:
             await self._disconnect_unlocked()
 
-    async def _disconnect_unlocked(self) -> None:
-        """Disconnect while already holding the client lock."""
+    async def _disconnect_unlocked(
+        self, *, keep_subscriptions: bool = False
+    ) -> None:
+        """Disconnect while already holding the client lock.
+
+        keep_subscriptions is for reconnect cycles (encrypt-existing-bond,
+        link-drop retry): do not stop_notify or forget the subscription
+        record, so if the same cached client object reconnects, _subscribe
+        does not stack another BlueZ watcher on it. Bonded CCCD state
+        persists across the disconnect; a different client object clears
+        the record in _subscribe, and the generation guard drops any
+        watcher leaked by the old registration.
+        """
         if self._pairing is not None:
             await self._pairing.stop()
             self._pairing = None
@@ -548,9 +579,10 @@ class SubZeroBleClient:
         self._client = None
         self._poll_channel = None
         self._unlocked = False
-        subscribed = list(self._subscribed)
-        self._subscribed.clear()
-        self._subscribed_client = None
+        subscribed = [] if keep_subscriptions else list(self._subscribed)
+        if not keep_subscriptions:
+            self._subscribed.clear()
+            self._subscribed_client = None
         if client is None:
             return
         if client.is_connected:
@@ -592,7 +624,10 @@ class SubZeroBleClient:
             # A half-set-up session (e.g. a failed write or unlock left no poll
             # channel) is still connected with live subscriptions. Close it so
             # it cannot keep feeding indications next to the new client.
-            await self._disconnect_unlocked()
+            # Generation guard drops its watchers once the new client
+            # subscribes; keep the record so a reused client object is
+            # not re-subscribed.
+            await self._disconnect_unlocked(keep_subscriptions=True)
         self._closing = False
         _LOGGER.info(
             "Connecting to Sub-Zero %s (%s)",
@@ -641,7 +676,7 @@ class SubZeroBleClient:
                 _LOGGER.info(
                     "Reconnecting so the GATT link uses the BLE bond"
                 )
-                await self._disconnect_unlocked()
+                await self._disconnect_unlocked(keep_subscriptions=True)
                 await asyncio.sleep(RECONNECT_GAP_SECONDS)
                 await self._connect_and_setup(
                     require_pair=require_pair,
@@ -679,7 +714,7 @@ class SubZeroBleClient:
                 await self._client.unpair()
             except Exception as err:
                 _LOGGER.debug("unpair: %s", err)
-        await self._disconnect_unlocked()
+        await self._disconnect_unlocked(keep_subscriptions=True)
         await asyncio.sleep(RECONNECT_GAP_SECONDS)
         await self._connect_and_setup(require_pair=True, encrypt_reconnect=False)
 
@@ -870,7 +905,7 @@ class SubZeroBleClient:
         )
         await asyncio.wait_for(
             client.start_notify(
-                characteristic, self._notification_handler_for(client)
+                characteristic, self._notification_handler_for(client, uuid)
             ),
             timeout=SUBSCRIBE_TIMEOUT,
         )

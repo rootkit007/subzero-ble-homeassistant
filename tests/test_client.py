@@ -274,13 +274,20 @@ class StaleGattClientTests(unittest.IsolatedAsyncioTestCase):
         ):
             await client._connect_and_setup()
 
-        leftover.stop_notify.assert_awaited_once_with(CHAR_D7_UUID.lower())
+        # Subscriptions are kept across the close so a reused client
+        # object is not re-subscribed; the fresh client's subscribe bumps
+        # the handler generation, dropping the leftover's watchers.
+        leftover.stop_notify.assert_not_awaited()
         leftover.disconnect.assert_awaited_once()
         self.assertIs(client._client, fresh)
         self.assertEqual(client._poll_channel.uuid, CHAR_D7_UUID)
 
     async def test_many_replaced_clients_warn_once_each(self) -> None:
-        """Issue #41: three stale clients tripled every fragment."""
+        """Issue #41: three stale clients tripled every fragment.
+
+        Superseded handler generations are now dropped silently before
+        the identity check, so no stale-client warnings are expected.
+        """
         client = SubZeroBleClient(_ble_device(), pin=PIN)
         d7 = _char(CHAR_D7_UUID)
         handlers = []
@@ -296,17 +303,13 @@ class StaleGattClientTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         client._response_future = loop.create_future()
         client._expect_uuid = CHAR_D7_UUID.lower()
-        with self.assertLogs(
-            "custom_components.subzero_ble.client", level="WARNING"
-        ) as logs:
-            for fragment in (b'{"status":0,', b'"resp":{"ref_set', b'_temp":38}}\n'):
-                for handler in handlers:
-                    handler(d7, bytearray(fragment))
+        for fragment in (b'{"status":0,', b'"resp":{"ref_set', b'_temp":38}}\n'):
+            for handler in handlers:
+                handler(d7, bytearray(fragment))
         raw = await asyncio.wait_for(client._response_future, timeout=1)
 
         self.assertEqual(raw, b'{"status":0,"resp":{"ref_set_temp":38}}')
-        stale_warnings = [line for line in logs.output if "earlier GATT client" in line]
-        self.assertEqual(len(stale_warnings), 3)
+        self.assertEqual(client._dropped_duplicate_indications, 0)
 
 
 class ConnectTimeoutTests(unittest.IsolatedAsyncioTestCase):
@@ -456,3 +459,52 @@ class ResubscribeTests(unittest.IsolatedAsyncioTestCase):
         client._client = second
         await client._subscribe(d7)
         second.start_notify.assert_awaited_once()
+
+
+class WatcherStackingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_superseded_watcher_on_same_client_is_ignored(self) -> None:
+        """Stacked watchers on a reused client object: only newest feeds."""
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        gatt = _gatt_with_channels(CHAR_D7_UUID)
+        handlers = []
+        gatt.start_notify = AsyncMock(
+            side_effect=lambda _char, cb: handlers.append(cb)
+        )
+        client._client = gatt
+        await client._subscribe(d7)
+        # Deliberate full disconnect forgets the record; reconnecting the
+        # same object subscribes again, stacking a second watcher.
+        client._subscribed.clear()
+        client._subscribed_client = None
+        await client._subscribe(d7)
+        old_handler, new_handler = handlers
+
+        loop = asyncio.get_running_loop()
+        client._response_future = loop.create_future()
+        client._expect_uuid = CHAR_D7_UUID.lower()
+        for fragment in (b'{"status":0,"resp":{"a":', b"1}}\n"):
+            old_handler(d7, bytearray(fragment))
+            new_handler(d7, bytearray(fragment))
+        raw = await asyncio.wait_for(client._response_future, timeout=1)
+        self.assertEqual(raw, b'{"status":0,"resp":{"a":1}}')
+        # Dropped by generation, not by duplicate suppression.
+        self.assertEqual(client._dropped_duplicate_indications, 0)
+
+    async def test_keep_subscriptions_disconnect_does_not_resubscribe(self) -> None:
+        """Encrypt-reconnect cycle must not stack another watcher."""
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        gatt = _gatt_with_channels(CHAR_D7_UUID)
+        gatt.start_notify = AsyncMock()
+        gatt.stop_notify = AsyncMock()
+        gatt.disconnect = AsyncMock()
+        client._client = gatt
+        await client._subscribe(d7)
+        await client._disconnect_unlocked(keep_subscriptions=True)
+        gatt.stop_notify.assert_not_awaited()
+        gatt.disconnect.assert_awaited_once()
+        # Same cached client object reconnects.
+        client._client = gatt
+        await client._subscribe(d7)
+        gatt.start_notify.assert_awaited_once()
