@@ -426,3 +426,33 @@ class BufferResyncTests(unittest.IsolatedAsyncioTestCase):
             client._notification_handler(d7, bytearray(b"x" * 64 + frame))
         raw = await asyncio.wait_for(client._response_future, timeout=1)
         self.assertEqual(raw, frame.rstrip(b"\n"))
+
+
+class ResubscribeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_client_object_is_not_resubscribed_after_drop(self) -> None:
+        """Re-running start_notify on a cached client stacks BlueZ watchers."""
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        gatt = _gatt_with_channels(CHAR_D7_UUID)
+        gatt.start_notify = AsyncMock()
+        client._client = gatt
+        await client._subscribe(d7)
+        # Unexpected drop, then the same cached client object reconnects.
+        client._disconnected(gatt)
+        client._client = gatt
+        await client._subscribe(d7)
+        gatt.start_notify.assert_awaited_once()
+
+    async def test_new_client_object_subscribes_afresh(self) -> None:
+        client = SubZeroBleClient(_ble_device(), pin=PIN)
+        d7 = _char(CHAR_D7_UUID)
+        first = _gatt_with_channels(CHAR_D7_UUID)
+        first.start_notify = AsyncMock()
+        client._client = first
+        await client._subscribe(d7)
+        client._disconnected(first)
+        second = _gatt_with_channels(CHAR_D7_UUID)
+        second.start_notify = AsyncMock()
+        client._client = second
+        await client._subscribe(d7)
+        second.start_notify.assert_awaited_once()

@@ -107,6 +107,12 @@ class SubZeroBleClient:
         self._client: BleakClientWithServiceCache | None = None
         self._poll_channel: BleakGATTCharacteristic | None = None
         self._subscribed: set[str] = set()
+        # Which GATT client object those subscriptions were registered on.
+        # establish_connection can hand back the same cached client after a
+        # drop; re-running start_notify on it stacks another BlueZ watcher
+        # each reconnect, multiplying duplicate indication delivery
+        # (observed: 600k+ duplicate fragments dropped in ~2.3 hours).
+        self._subscribed_client: BleakClientWithServiceCache | None = None
         self._closing = False
         self._unlocked = False
         self._use_get_verb = False
@@ -134,6 +140,10 @@ class SubZeroBleClient:
             return CONNECTION_DIAGNOSTIC
         return CONNECTION_CONNECTED
 
+    def _is_subscribed(self, uuid: str) -> bool:
+        """True if `uuid` is subscribed on the current GATT client."""
+        return uuid in self._subscribed and self._subscribed_client is self._client
+
     def _disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Handle an unexpected disconnect from the appliance."""
         # Pair() is followed by a reconnect so ATT uses the bond. The first
@@ -145,7 +155,10 @@ class SubZeroBleClient:
             )
             return
         self._poll_channel = None
-        self._subscribed.clear()
+        # Keep _subscribed/_subscribed_client: if the same cached client
+        # object reconnects, its BlueZ watchers are still registered and
+        # must not be stacked again. A different client object clears the
+        # set in _subscribe. Deliberate disconnect clears both.
         self._unlocked = False
         self._buffers.clear()
         self._last_indication.clear()
@@ -234,7 +247,7 @@ class SubZeroBleClient:
             # which is how reassembly overflowed and polls garbled while
             # the appliance itself was reachable and bonded.
             self._dropped_duplicate_indications += 1
-            if self._dropped_duplicate_indications % 100 == 1:
+            if self._dropped_duplicate_indications % 10000 == 1:
                 _LOGGER.warning(
                     "Dropping duplicate Sub-Zero indications on %s "
                     "(%s dropped so far); BlueZ is delivering each "
@@ -404,7 +417,7 @@ class SubZeroBleClient:
         name = _channel_name(channel)
         await self._subscribe_optional(channel)
         _LOGGER.info("Sending display_pin on %s for %s seconds", name, duration)
-        subscribed = str(channel.uuid).lower() in self._subscribed
+        subscribed = self._is_subscribed(str(channel.uuid).lower())
         if subscribed:
             try:
                 raw = await self._write_and_wait(
@@ -482,7 +495,7 @@ class SubZeroBleClient:
                 "check the PIN and watch the appliance display."
             )
         await self._subscribe_optional(channel)
-        if str(channel.uuid).lower() not in self._subscribed:
+        if not self._is_subscribed(str(channel.uuid).lower()):
             raise BleakError(
                 "Could not subscribe to D5. The adapter is not bonded yet."
             )
@@ -537,6 +550,7 @@ class SubZeroBleClient:
         self._unlocked = False
         subscribed = list(self._subscribed)
         self._subscribed.clear()
+        self._subscribed_client = None
         if client is None:
             return
         if client.is_connected:
@@ -562,7 +576,7 @@ class SubZeroBleClient:
                 d5 = _characteristic_by_uuid(self._client, CHAR_D5_UUID)
                 d6 = _characteristic_by_uuid(self._client, CHAR_D6_UUID)
                 await self._unlock_channels(d5, d6)
-                if d6 is not None and str(d6.uuid).lower() in self._subscribed:
+                if d6 is not None and self._is_subscribed(str(d6.uuid).lower()):
                     self._poll_channel = d6
             return
 
@@ -689,7 +703,7 @@ class SubZeroBleClient:
                 d5 = _characteristic_by_uuid(client, CHAR_D5_UUID)
                 d6 = _characteristic_by_uuid(client, CHAR_D6_UUID)
                 await self._subscribe_encrypted_channels(d5, d6)
-            if d6 is not None and str(d6.uuid).lower() in self._subscribed:
+            if d6 is not None and self._is_subscribed(str(d6.uuid).lower()):
                 self._poll_channel = d6
                 _LOGGER.info("Using D6 for full-state polling after unlock")
             elif d7 is not None:
@@ -722,7 +736,7 @@ class SubZeroBleClient:
     ) -> bool:
         """Return True if D5 or D6 CCCD subscribe succeeded."""
         for channel in (d5, d6):
-            if channel is not None and str(channel.uuid).lower() in self._subscribed:
+            if channel is not None and self._is_subscribed(str(channel.uuid).lower()):
                 return True
         return False
 
@@ -759,7 +773,7 @@ class SubZeroBleClient:
         command = unlock_command(self._pin)
         unlocked_any = False
         for channel in (d5, d6):
-            if channel is None or str(channel.uuid).lower() not in self._subscribed:
+            if channel is None or not self._is_subscribed(str(channel.uuid).lower()):
                 continue
             name = _channel_name(channel)
             _LOGGER.info("Sending unlock_channel on %s", name)
@@ -841,10 +855,13 @@ class SubZeroBleClient:
     async def _subscribe(self, characteristic: BleakGATTCharacteristic) -> None:
         """Subscribe to indications/notifications on a characteristic."""
         uuid = str(characteristic.uuid).lower()
-        if uuid in self._subscribed:
+        if self._is_subscribed(uuid):
             return
         client = self._client
         assert client is not None
+        if self._subscribed_client is not client:
+            self._subscribed.clear()
+            self._subscribed_client = client
         _BLE_LOG.debug(
             "CCCD subscribe %s handle=%s props=%s",
             _channel_name(characteristic),
