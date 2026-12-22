@@ -508,3 +508,65 @@ class WatcherStackingTests(unittest.IsolatedAsyncioTestCase):
         client._client = gatt
         await client._subscribe(d7)
         gatt.start_notify.assert_awaited_once()
+
+
+class EmptyGattConnectTests(unittest.IsolatedAsyncioTestCase):
+    """Connected with zero GATT services must retry, not proceed.
+
+    Dec 22, 2026: BlueZ service cache empty + marginal link (-95 dBm);
+    establish_connection reported Connected with no characteristics, the
+    client burned its pairing/encrypt reconnects, then failed at
+    poll-channel select with "Discovered characteristics: []".
+    """
+
+    def _empty_client(self) -> MagicMock:
+        gatt = _connected_gatt_client()
+        gatt.disconnect = AsyncMock()
+        gatt.stop_notify = AsyncMock()
+        return gatt
+
+    async def test_empty_gatt_then_good_gatt_recovers(self) -> None:
+        client = SubZeroBleClient(_ble_device())
+        empty = self._empty_client()
+        fresh = _connected_gatt_client()
+        fresh.services = [
+            SimpleNamespace(uuid="svc", characteristics=[_char(CHAR_D7_UUID)])
+        ]
+        fresh.start_notify = AsyncMock()
+        establish = AsyncMock(side_effect=[empty, fresh])
+        with (
+            patch(
+                "custom_components.subzero_ble.client.establish_connection",
+                new=establish,
+            ),
+            patch(
+                "custom_components.subzero_ble.client.asyncio.sleep",
+                new=AsyncMock(),
+            ),
+        ):
+            await client._connect_and_setup()
+        self.assertEqual(establish.await_count, 2)
+        empty.disconnect.assert_awaited_once()
+        self.assertIs(client._client, fresh)
+        self.assertEqual(client._poll_channel.uuid, CHAR_D7_UUID)
+
+    async def test_empty_gatt_exhausts_attempts(self) -> None:
+        client = SubZeroBleClient(_ble_device())
+        establish = AsyncMock(side_effect=lambda *a, **k: self._empty_client())
+        with (
+            patch(
+                "custom_components.subzero_ble.client.establish_connection",
+                new=establish,
+            ),
+            patch(
+                "custom_components.subzero_ble.client.asyncio.sleep",
+                new=AsyncMock(),
+            ),
+            patch(
+                "custom_components.subzero_ble.client.EMPTY_GATT_CONNECT_ATTEMPTS",
+                3,
+            ),
+        ):
+            with self.assertRaisesRegex(BleakError, "no Sub-Zero characteristics"):
+                await client._connect_and_setup()
+        self.assertEqual(establish.await_count, 3)

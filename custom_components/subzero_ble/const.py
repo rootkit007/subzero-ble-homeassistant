@@ -42,6 +42,11 @@ LINK_SETTLE_SECONDS = 0.4
 # The appliance allows one BLE connection; wait for the slot after we drop it
 # so the follow-up connect can encrypt with the stored bond.
 RECONNECT_GAP_SECONDS = 1.0
+# With an empty BlueZ service cache, a marginal link can report Connected
+# with zero GATT services (discovery dropped mid-way). Retry the whole
+# connect instead of proceeding to pairing/subscribe with no channels;
+# one clean discovery repopulates the cache for later connects.
+EMPTY_GATT_CONNECT_ATTEMPTS = 5
 PAIR_TIMEOUT = 60.0
 UNLOCK_TIMEOUT = 15.0
 DISPLAY_PIN_DURATION = 20

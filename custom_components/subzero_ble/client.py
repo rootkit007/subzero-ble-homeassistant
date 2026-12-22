@@ -28,6 +28,7 @@ from .const import (
     DISPLAY_PIN_RETRY_SECONDS,
     DISPLAY_PIN_RETRY_TIMEOUT,
     DUPLICATE_INDICATION_WINDOW_SECONDS,
+    EMPTY_GATT_CONNECT_ATTEMPTS,
     GET_ASYNC_COMMAND,
     GET_COMMAND,
     LINK_SETTLE_SECONDS,
@@ -628,40 +629,69 @@ class SubZeroBleClient:
             # subscribes; keep the record so a reused client object is
             # not re-subscribed.
             await self._disconnect_unlocked(keep_subscriptions=True)
-        self._closing = False
-        _LOGGER.info(
-            "Connecting to Sub-Zero %s (%s)",
-            self._ble_device.name,
-            self._ble_device.address,
-        )
-        try:
-            self._client = await asyncio.wait_for(
-                establish_connection(
-                    BleakClientWithServiceCache,
-                    self._ble_device,
-                    name=self._ble_device.name or self._ble_device.address,
-                    disconnected_callback=self._disconnected,
-                    max_attempts=3,
-                ),
-                timeout=CONNECT_TIMEOUT,
+        for attempt in range(1, EMPTY_GATT_CONNECT_ATTEMPTS + 1):
+            self._closing = False
+            _LOGGER.info(
+                "Connecting to Sub-Zero %s (%s)",
+                self._ble_device.name,
+                self._ble_device.address,
             )
-        except TimeoutError as err:
-            # str(TimeoutError()) is empty, which left "Could not verify PIN: "
-            # and "poll failed ...; retrying: " with no reason (issue #41).
-            raise BleakError(
-                f"Timed out after {CONNECT_TIMEOUT:.0f}s connecting to Sub-Zero "
-                f"{self._ble_device.address}"
-            ) from err
-        _log_gatt_table(self._client)
-        _BLE_LOG.debug(
-            "Connected to %s mtu=%s rssi=%s",
-            self._ble_device.address,
-            getattr(self._client, "mtu_size", None),
-            getattr(self._ble_device, "rssi", None),
-        )
-        await asyncio.sleep(LINK_SETTLE_SECONDS)
-        # The disconnect callback may have cleared `_client` during settle.
-        self._require_connected()
+            try:
+                self._client = await asyncio.wait_for(
+                    establish_connection(
+                        BleakClientWithServiceCache,
+                        self._ble_device,
+                        name=self._ble_device.name or self._ble_device.address,
+                        disconnected_callback=self._disconnected,
+                        max_attempts=3,
+                    ),
+                    timeout=CONNECT_TIMEOUT,
+                )
+            except TimeoutError as err:
+                # str(TimeoutError()) is empty, which left "Could not verify
+                # PIN: " and "poll failed ...; retrying: " with no reason
+                # (issue #41).
+                raise BleakError(
+                    f"Timed out after {CONNECT_TIMEOUT:.0f}s connecting to "
+                    f"Sub-Zero {self._ble_device.address}"
+                ) from err
+            _log_gatt_table(self._client)
+            _BLE_LOG.debug(
+                "Connected to %s mtu=%s rssi=%s",
+                self._ble_device.address,
+                getattr(self._client, "mtu_size", None),
+                getattr(self._ble_device, "rssi", None),
+            )
+            await asyncio.sleep(LINK_SETTLE_SECONDS)
+            # The disconnect callback may have cleared `_client` during settle.
+            self._require_connected()
+            if any(
+                _characteristic_by_uuid(self._client, uuid) is not None
+                for uuid in (CHAR_D5_UUID, CHAR_D6_UUID, CHAR_D7_UUID)
+            ):
+                break
+            # Connected with an empty GATT table: discovery dropped mid-way
+            # on a marginal link and BlueZ has no cached services to fall
+            # back on. Proceeding only fails later at poll-channel select,
+            # after the pairing/encrypt reconnect dance burns more connects.
+            # Drop and retry the whole connect; one clean discovery
+            # repopulates the BlueZ cache.
+            _LOGGER.warning(
+                "Connected to Sub-Zero %s with no GATT characteristics "
+                "(empty service discovery, attempt %s/%s); reconnecting",
+                self._ble_device.address,
+                attempt,
+                EMPTY_GATT_CONNECT_ATTEMPTS,
+            )
+            await self._disconnect_unlocked(keep_subscriptions=True)
+            if attempt == EMPTY_GATT_CONNECT_ATTEMPTS:
+                raise BleakError(
+                    "GATT discovery returned no Sub-Zero characteristics "
+                    f"after {EMPTY_GATT_CONNECT_ATTEMPTS} connections to "
+                    f"{self._ble_device.address} (empty BlueZ service cache; "
+                    "link too marginal for discovery?)"
+                )
+            await asyncio.sleep(RECONNECT_GAP_SECONDS)
         if self._pin:
             try:
                 await self._ensure_paired()
